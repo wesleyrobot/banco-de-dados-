@@ -1,0 +1,87 @@
+# Multi-stage build para produção segura
+FROM python:3.11-slim as builder
+
+# Variáveis de build
+ARG APP_VERSION=2.0.1
+ARG BUILD_DATE
+ARG VCS_REF
+
+# Labels para metadados
+LABEL maintainer="Contact System" \
+      version="${APP_VERSION}" \
+      description="Sistema seguro de contatos" \
+      build-date="${BUILD_DATE}" \
+      vcs-ref="${VCS_REF}"
+
+# Instalar dependências de build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    gcc \
+    g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+# Criar venv isolado
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Copiar apenas requirements primeiro (cache layer)
+COPY requirements-prod.txt /tmp/requirements.txt
+
+# Instalar dependências Python
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    pip install --no-cache-dir -r /tmp/requirements.txt
+
+# Stage 2: Runtime image
+FROM python:3.11-slim as runtime
+
+# Variáveis de ambiente de segurança
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Instalar apenas runtime dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    dumb-init \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get purge -y --auto-remove
+
+# Criar usuário não-privilegiado
+RUN groupadd -r appgroup --gid=1000 && \
+    useradd -r -g appgroup --uid=1000 --home-dir=/app --shell=/bin/bash appuser
+
+# Criar estrutura de diretórios com permissões corretas
+RUN mkdir -p /app/{data,uploads,exports,logs} && \
+    chown -R appuser:appgroup /app && \
+    chmod -R 750 /app
+
+# Copiar venv do builder
+COPY --from=builder --chown=appuser:appgroup /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Trocar para usuário não-root
+USER appuser
+WORKDIR /app
+
+# Copiar código da aplicação
+COPY --chown=appuser:appgroup main.py .
+COPY --chown=appuser:appgroup monitoring.py .
+
+# Copiar script de inicialização
+COPY --chown=appuser:appgroup docker-entrypoint.sh .
+RUN chmod +x docker-entrypoint.sh
+
+# Expor apenas porta necessária
+EXPOSE 8000
+
+# Health check robusto
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
+
+# Usar dumb-init como PID 1 para proper signal handling
+ENTRYPOINT ["/usr/bin/dumb-init", "--"]
+
+# Comando padrão
+CMD ["./docker-entrypoint.sh"]

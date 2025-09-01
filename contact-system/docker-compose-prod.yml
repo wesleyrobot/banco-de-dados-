@@ -1,0 +1,212 @@
+version: '3.8'
+
+services:
+  contact-system:
+    build: 
+      context: .
+      dockerfile: Dockerfile.prod
+    container_name: contact_system_secure
+    restart: always
+    ports:
+      - "127.0.0.1:8000:8000"  # Bind apenas no localhost
+    volumes:
+      - ./data:/app/data:rw
+      - ./uploads:/app/uploads:rw
+      - ./exports:/app/exports:rw
+      - ./logs:/app/logs:rw
+      - /etc/localtime:/etc/localtime:ro  # Sincronizar timezone
+    environment:
+      - DATABASE_URL=sqlite:///./data/contatos.db
+      - UPLOAD_FOLDER=/app/uploads
+      - EXPORT_FOLDER=/app/exports
+      - ENV=production
+      - LOG_LEVEL=info
+      - MAX_WORKERS=4
+      - SECRET_KEY_FILE=/run/secrets/secret_key
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-localhost}
+      - MAX_UPLOAD_SIZE=52428800  # 50MB
+      - PYTHONUNBUFFERED=1
+    secrets:
+      - secret_key
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    networks:
+      - contact_network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '1.0'
+        reservations:
+          memory: 512M
+          cpus: '0.5'
+
+  nginx:
+    image: nginx:alpine
+    container_name: contact_nginx
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx-prod.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+      - ./logs/nginx:/var/log/nginx:rw
+      - /etc/localtime:/etc/localtime:ro
+    depends_on:
+      contact-system:
+        condition: service_healthy
+    networks:
+      - contact_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+
+  backup:
+    image: alpine:latest
+    container_name: contact_backup
+    restart: always
+    volumes:
+      - ./data:/backup/data:ro
+      - ./backups:/backup/output:rw
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      - BACKUP_RETENTION_DAYS=7
+      - BACKUP_INTERVAL_HOURS=24
+    command: |
+      sh -c '
+        # Instalar ferramentas necessárias
+        apk add --no-cache tar gzip sqlite curl
+        
+        echo "Backup service iniciado"
+        
+        while true; do
+          echo "[$$(date)] Iniciando backup automático..."
+          
+          # Verificar se o banco está acessível
+          if [ -f /backup/data/contatos.db ]; then
+            # Verificar integridade do banco
+            if sqlite3 /backup/data/contatos.db "PRAGMA integrity_check;" | grep -q "ok"; then
+              timestamp=$$(date +%Y%m%d_%H%M%S)
+              backup_file="/backup/output/backup_$${timestamp}.tar.gz"
+              
+              # Criar backup comprimido
+              cd /backup && tar -czf "$${backup_file}" data/
+              
+              if [ -f "$${backup_file}" ]; then
+                echo "[$$(date)] Backup criado: $${backup_file}"
+                
+                # Verificar integridade do backup
+                if tar -tzf "$${backup_file}" > /dev/null 2>&1; then
+                  echo "[$$(date)] Backup verificado com sucesso"
+                else
+                  echo "[$$(date)] ERRO: Backup corrompido, removendo..."
+                  rm -f "$${backup_file}"
+                fi
+              else
+                echo "[$$(date)] ERRO: Falha ao criar backup"
+              fi
+            else
+              echo "[$$(date)] ERRO: Banco de dados corrompido, pulando backup"
+            fi
+          else
+            echo "[$$(date)] Banco de dados não encontrado"
+          fi
+          
+          # Limpar backups antigos
+          find /backup/output -name "backup_*.tar.gz" -mtime +$${BACKUP_RETENTION_DAYS:-7} -delete
+          
+          # Aguardar próximo backup
+          sleep $$(($${BACKUP_INTERVAL_HOURS:-24} * 3600))
+        done
+      '
+    networks:
+      - contact_network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.2'
+
+  monitoring:
+    build:
+      context: .
+      dockerfile: Dockerfile.monitoring
+    container_name: contact_monitoring
+    restart: always
+    volumes:
+      - ./logs:/app/logs:rw
+      - ./monitoring:/app/monitoring:rw
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      - MONITORING_INTERVAL=300  # 5 minutos
+      - ALERT_EMAIL=${ALERT_EMAIL}
+      - API_URL=http://contact-system:8000
+    depends_on:
+      - contact-system
+    networks:
+      - contact_network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.2'
+
+networks:
+  contact_network:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: contact_br0
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+secrets:
+  secret_key:
+    file: ./secrets/secret_key.txt
+
+volumes:
+  contact_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./data
+  
+  contact_backups:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./backups
